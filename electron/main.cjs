@@ -9,8 +9,11 @@
 const { app, BrowserWindow, shell, ipcMain, dialog } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
+const os = require('node:os');
+const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { startServerProcess, stopServerProcess } = require('./server-process.cjs');
+const { isTrustedAppUrl, isSafeLocalPath, isSafeOpenPath } = require('./ipc-guard.cjs');
 
 // 环境自愈：某些环境（如把 Electron 当 Node 用的沙箱/CI）会预设 ELECTRON_RUN_AS_NODE，
 // 这会让 Electron 退化成纯 Node（require('electron') 拿不到 API）。此时去掉它重启自己。
@@ -147,54 +150,73 @@ function createWindow() {
   });
   mainWindow.on('closed', () => { mainWindow = null; });
 
-  // 外链交给系统浏览器，不在应用内开新窗
+  // 外链交给系统浏览器，不在应用内开新窗，也禁止主窗口顶层导航离开本机应用源
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (isTrustedAppUrl(url, PORT)) return;
+    event.preventDefault();
+    if (/^https?:\/\//.test(url)) shell.openExternal(url);
+  });
 
   if(ipcRegistered)return;
   ipcRegistered=true;
+  const fromTrustedFrame = (event) => isTrustedAppUrl(event?.senderFrame?.url, PORT);
 
-  ipcMain.on('tracery:win-minimize', () => mainWindow && mainWindow.minimize());
-  ipcMain.on('tracery:win-maximize', () => {
-    if (!mainWindow) return;
+  ipcMain.on('tracery:win-minimize', (e) => { if (fromTrustedFrame(e) && mainWindow) mainWindow.minimize(); });
+  ipcMain.on('tracery:win-maximize', (e) => {
+    if (!fromTrustedFrame(e) || !mainWindow) return;
     if (mainWindow.isMaximized()) mainWindow.unmaximize();
     else mainWindow.maximize();
   });
-  ipcMain.on('tracery:win-close', () => mainWindow && mainWindow.close());
+  ipcMain.on('tracery:win-close', (e) => { if (fromTrustedFrame(e) && mainWindow) mainWindow.close(); });
 
-  // 附件右键菜单用：在资源管理器中定位 / 用系统默认应用打开（只接受绝对路径）
+  // 附件右键菜单用：在资源管理器中定位 / 用系统默认应用打开（校验本机应用源与安全本地路径）
   ipcMain.on('tracery:reveal', (e, p) => {
-    if (typeof p === 'string' && path.isAbsolute(p)) shell.showItemInFolder(p);
+    if (!fromTrustedFrame(e) || !isSafeLocalPath(p)) return;
+    const resolved = path.resolve(p);
+    if (fs.existsSync(resolved)) shell.showItemInFolder(resolved);
   });
   ipcMain.on('tracery:open-path', (e, p) => {
-    if (typeof p === 'string' && path.isAbsolute(p)) shell.openPath(p);
+    if (!fromTrustedFrame(e) || !isSafeOpenPath(p)) return;
+    const resolved = path.resolve(p);
+    if (fs.existsSync(resolved)) shell.openPath(resolved);
   });
 
-  // 导出 PDF：隐藏窗口渲染 HTML → printToPDF → 保存对话框
+  // 导出 PDF：写入临时 HTML 文件（突破 data: URL 2MB 上限）→ 禁用脚本的隐藏窗口渲染 → printToPDF
   ipcMain.handle('tracery:export-pdf', async (e, { html, name } = {}) => {
-    if (typeof html !== 'string') return null;
+    if (!fromTrustedFrame(e) || typeof html !== 'string') return null;
     const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
       title: '导出 PDF',
       defaultPath: name || 'note.pdf',
       filters: [{ name: 'PDF', extensions: ['pdf'] }],
     });
     if (canceled || !filePath) return null;
-    const win = new BrowserWindow({ show: false, webPreferences: { sandbox: true } });
+    const tmpHtml = path.join(os.tmpdir(), `tracery-export-${crypto.randomUUID()}.html`);
+    const win = new BrowserWindow({
+      show: false,
+      webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, javascript: false },
+    });
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('will-navigate', (event) => event.preventDefault());
     try {
-      await win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+      fs.writeFileSync(tmpHtml, html, { encoding: 'utf8', mode: 0o600 });
+      await win.loadFile(tmpHtml);
       await new Promise((r) => setTimeout(r, 400));   // 等字体/图片就位
       const pdf = await win.webContents.printToPDF({ printBackground: true, pageSize: 'A4' });
       fs.writeFileSync(filePath, pdf);
       return filePath;
     } finally {
       win.destroy();
+      fs.rmSync(tmpHtml, { force: true });
     }
   });
 
   // 原生「选择仓库文件夹」对话框
   ipcMain.handle('tracery:pick-vault', async (event, purpose) => {
+    if (!fromTrustedFrame(event)) return null;
     const res = await dialog.showOpenDialog(mainWindow, {
       title: purpose === 'parent' ? '选择新仓库的存放目录' : '选择仓库文件夹',
       properties: ['openDirectory', 'createDirectory'],
@@ -204,6 +226,7 @@ function createWindow() {
     return res.filePaths[0];
   });
   ipcMain.handle('tracery:pick-backup-directory', async (event, purpose) => {
+    if (!fromTrustedFrame(event)) return null;
     const labels = { destination: '选择备份存放文件夹', source: '选择完整备份文件夹', restore: '选择恢复仓库存放文件夹' };
     if (!Object.hasOwn(labels, purpose)) return null;
     const result = await dialog.showOpenDialog(mainWindow, { title: labels[purpose], properties: ['openDirectory', 'createDirectory'], buttonLabel: '选择此文件夹' });

@@ -3,10 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 import { WebSocket } from 'ws';
 import { resolveInVault } from '../server/path-guard.js';
 import { isLocalClient } from '../server/request-guard.js';
+const require = createRequire(import.meta.url);
+const { isTrustedAppUrl, isSafeLocalPath, isSafeOpenPath } = require('../electron/ipc-guard.cjs');
 
 const ROOT = path.resolve(import.meta.dirname, '..'), HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'tracery-security-'));
 const VAULT = path.join(HOME, 'vault'), OUTSIDE = path.join(HOME, 'vault-evil');
@@ -17,6 +20,22 @@ fs.symlinkSync(OUTSIDE, path.join(VAULT, 'outside-link'), process.platform === '
 fs.writeFileSync(path.join(HOME, 'tracery.config.json'), JSON.stringify({ currentVault: VAULT }));
 assert.equal(isLocalClient({ socket: { remoteAddress: '::ffff:127.0.0.1' } }), true);
 assert.equal(isLocalClient({ socket: { remoteAddress: '203.0.113.77' } }), false);
+// Electron IPC 边界守卫：仅信任本机应用源，拒绝 UNC 与高危可执行文件
+assert.equal(isTrustedAppUrl('http://localhost:9520/', 9520), true);
+assert.equal(isTrustedAppUrl('http://127.0.0.1:9520/index.html', 9520), true);
+for (const bad of ['https://localhost:9520/', 'http://localhost:9521/', 'http://evil.example:9520/', 'file:///C:/a.html', 'javascript:alert(1)', 'data:text/html,hi', '']) {
+  assert.equal(isTrustedAppUrl(bad, 9520), false, `unexpected trusted url: ${bad}`);
+}
+assert.equal(isSafeLocalPath(VAULT), true);
+for (const badPath of ['relative/a.png', '\\\\server\\share\\a.png', '//server/share/a.png', `${VAULT}\0.png`, '']) {
+  assert.equal(isSafeLocalPath(badPath), false, `unexpected safe local path: ${badPath}`);
+}
+assert.equal(isSafeOpenPath(VAULT), true);
+assert.equal(isSafeOpenPath(path.join(VAULT, 'doc.pdf')), true);
+assert.equal(isSafeOpenPath(path.join(VAULT, 'pic.png')), true);
+for (const badOpen of ['evil.exe', 'run.bat', 'script.ps1', 'a.cmd', 'drop.vbs', 'link.lnk', 'evil.msi']) {
+  assert.equal(isSafeOpenPath(path.join(VAULT, badOpen)), false, `unexpected safe open path: ${badOpen}`);
+}
 for (const rel of ['../vault-evil/sentinel.md', '..\\vault-evil\\sentinel.md', VAULT, 'C:\\outside.md', '/outside.md', '\\\\server\\share\\a.md', '', '.', 'a/../b.md', 'a.md:stream', 'NUL.md', 'a\0b', 'outside-link/new.md']) assert.throws(() => resolveInVault(VAULT, rel), /路径|链接/);
 const PORT = 9641, BASE = `http://localhost:${PORT}`, sleep = ms => new Promise(r => setTimeout(r, ms));
 const packed = process.env.TRACERY_TEST_EXE;
@@ -67,6 +86,23 @@ try {
   assert.equal((await request('/api/trash/restore', { method: 'POST', body: { id: trash[0].id } })).status, 200);
   for (let i = 0; i < 2; i++) assert.equal((await request('/api/asset', { method: 'POST', body: { dir: '', name: '根目录图片', data: 'data:image/png;base64,aGVsbG8=' } })).status, 200);
   assert.ok(fs.existsSync(path.join(VAULT, '根目录图片-2.png')));
+  // overwrite 禁止跨类型覆盖（如用图片覆盖 Markdown 笔记），允许同类型图片覆盖
+  assert.equal((await request('/api/asset', { method: 'POST', body: { overwrite: '原笔记.md', data: 'data:image/png;base64,aGVsbG8=' } })).status, 400);
+  assert.equal(fs.readFileSync(path.join(VAULT, '原笔记.md'), 'utf8'), '# 原内容');
+  assert.equal((await request('/api/asset', { method: 'POST', body: { overwrite: '根目录图片.png', data: 'data:image/png;base64,d29ybGQ=' } })).status, 200);
+  assert.equal(fs.readFileSync(path.join(VAULT, '根目录图片.png'), 'utf8'), 'world');
+  // PUT /api/note 非字符串 content 与畸形 URL 编码应明确返回 400 而非 500
+  for (const badContent of [null, 123, { text: 'bad' }, ['a']]) {
+    assert.equal((await request('/api/note', { method: 'PUT', body: { path: '原笔记.md', content: badContent } })).status, 400);
+  }
+  assert.equal(fs.readFileSync(path.join(VAULT, '原笔记.md'), 'utf8'), '# 原内容');
+  assert.equal((await request('/%E0%A4%A')).status, 400);
+  // /api/file 正常流式返回，删除后返回 404 且服务进程存活
+  const fileHit = await request('/api/file?path=' + encodeURIComponent('根目录图片.png'));
+  assert.equal(fileHit.status, 200); assert.equal(fileHit.data, 'world');
+  fs.unlinkSync(path.join(VAULT, '根目录图片.png'));
+  assert.equal((await request('/api/file?path=' + encodeURIComponent('根目录图片.png'))).status, 404);
+  assert.equal((await request('/api/state')).status, 200);
   assert.equal((await request('/js/app.js')).status, 200);
-  console.log('PASS 合法同源和本机客户端写入、历史恢复、回收站恢复、根目录附件重名及静态资源');
+  console.log('PASS 合法同源和本机客户端写入、历史恢复、回收站恢复、附件覆盖边界、类型/编码校验与安全流式读取');
 } finally { server.kill(); }

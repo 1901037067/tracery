@@ -25,6 +25,10 @@ assert.equal(fences.length, 3); assert.ok(fences[1].code.includes('```python'));
 assert.equal(parseMarkdown('```\n未闭合的最后一行').blocks[0].closed, false);
 assert.equal(inlineMath('价格 $5 和 $10；\\$x\\$；`$x$`').length, 0);
 assert.equal(blocks.filter(block => block.type === 'math').length, 2);
+fs.mkdirSync(path.join(VAULT, '附件'), { recursive: true });
+fs.writeFileSync(path.join(VAULT, '附件', '导图.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64'));
+fs.writeFileSync(path.join(VAULT, '子片段.md'), '## 嵌入小节\n\n来自被嵌入笔记的正文。');
+fs.writeFileSync(path.join(VAULT, '导出验证.md'), '# 导出测试\n\n相对图片：![](附件/导图.png)\n\n双链图片：![[导图.png|240]]\n\n笔记嵌入：![[子片段]]\n\n公式：$E=mc^2$\n');
 fs.writeFileSync(path.join(VAULT, '预览.md'), md);
 fs.writeFileSync(path.join(HOME, 'tracery.config.json'), JSON.stringify({ currentVault: VAULT }));
 const PORT = 9636, BASE = `http://127.0.0.1:${PORT}`, sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -118,8 +122,30 @@ try {
   await page.evaluate(() => { const editor = window.__tracery.editor; editor.view.dispatch({ changes: { from: 0, to: editor.view.state.doc.length, insert: '```python\nprint("最后一行不应消失")' }, selection: { anchor: 0 } }); });
   assert.ok(await page.$$eval('.cm-lp-code-line', nodes => nodes.some(node => node.textContent.includes('最后一行不应消失'))));
   await page.click('#btn-theme'); await page.screenshot({ path: path.join(OUT, 'code-dark.png') });
+  // 验证导出 HTML：相对图片、![[图片]]、![[笔记]] 嵌入以及主题/KaTeX 样式均正确内联
+  await page.click('[data-path="导出验证.md"]');
+  await page.waitForFunction(() => window.__tracery.state.currentPath === '导出验证.md');
+  const exported = await page.evaluate(async () => {
+    const html = await window.__tracery.buildExportHtml();
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const imgs = [...doc.querySelectorAll('img')].map(img => ({ src: img.getAttribute('src') || '', width: img.style.width || '' }));
+    return {
+      imgs,
+      embedText: doc.querySelector('.export-embed')?.textContent || '',
+      hasSlotLeft: !!doc.querySelector('.embed-slot'),
+      hasThemeVar: html.includes('--accent'),
+      hasKatexCss: html.includes('.katex{') || html.includes('.katex '),
+    };
+  });
+  assert.equal(exported.imgs.length, 2, `导出应包含 2 张图片，实际：${JSON.stringify(exported.imgs)}`);
+  assert.ok(exported.imgs.every(img => img.src.startsWith('data:image/png;base64,')), `导出图片应全部转为 data URL：${JSON.stringify(exported.imgs)}`);
+  assert.ok(exported.imgs.some(img => img.width === '240px'), '双链图片宽度标注应保留');
+  assert.ok(exported.embedText.includes('来自被嵌入笔记的正文'), `笔记嵌入内容应展开：${exported.embedText}`);
+  assert.equal(exported.hasSlotLeft, false, '导出后不应残留未展开的 .embed-slot');
+  assert.equal(exported.hasThemeVar, true, '导出应包含主题 CSS 变量');
+  assert.equal(exported.hasKatexCss, true, '含公式文档导出应内联 KaTeX 样式');
   assert.deepEqual(errors, []);
-  console.log('PASS 预览不改原文、下划线/公式/嵌套围栏往返保真、未闭合代码末行与暗色主题');
+  console.log('PASS 预览不改原文、下划线/公式/嵌套围栏往返保真、未闭合代码末行、暗色主题与导出图片/嵌入/样式完整内联');
 } catch (error) {
   if (page) { console.error('页面错误', errors); await page.screenshot({ path: path.join(OUT, 'failure.png') }); }
   throw error;

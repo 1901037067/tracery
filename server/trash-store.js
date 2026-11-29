@@ -32,8 +32,10 @@ export function createTrashStore(home) {
       const item = { id: match[1], name: match[2], path: match[2], deletedAt: Number(match[1].split('-')[0]), originalPathUnknown: true };
       if (valid(item)) found.set(item.id, item);
     }
-    return [...found.values()].filter(item => { resolveUserPath(root, item.path); return fs.existsSync(payload(dir, item)); })
-      .sort((a, b) => b.deletedAt - a.deletedAt);
+    return [...found.values()].filter(item => {
+      try { resolveUserPath(root, item.path); } catch { return false; }
+      return fs.existsSync(payload(dir, item));
+    }).sort((a, b) => b.deletedAt - a.deletedAt);
   }
   const commit = (dir, items) => writeJson(path.join(dir, 'index.json'), items);
   async function inventory(root) {

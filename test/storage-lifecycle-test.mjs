@@ -96,9 +96,13 @@ fs.writeFileSync(index, '{');
 const folder = trash.list(VAULT).find(item => item.path === 'folder'); assert.ok(folder);
 await trash.restore(VAULT, folder.id); assert.equal(fs.readFileSync(path.join(source, 'child.md'), 'utf8'), 'directory original');
 fs.writeFileSync(path.join(dir, '123456-abcdef__orphan.md'), 'orphan');
+// 单条含越界/非法路径的坏元数据应被跳过，不得导致整个回收站不可用
+fs.writeFileSync(path.join(dir, '123457-fedcba__evil.md'), 'bad-entry');
+fs.writeFileSync(path.join(dir, '123457-fedcba.entry.json'), JSON.stringify({ id: '123457-fedcba', name: 'evil.md', path: '../outside.md', deletedAt: 123457 }));
 const orphan = trash.list(VAULT).find(item => item.name === 'orphan.md'); assert.equal(orphan.originalPathUnknown, true);
+assert.equal(trash.list(VAULT).some(item => item.id === '123457-fedcba'), false);
 await trash.restore(VAULT, orphan.id); assert.equal(fs.readFileSync(path.join(VAULT, 'orphan.md'), 'utf8'), 'orphan');
-console.log('PASS 回收站索引失败/损坏仍能列出恢复，跨盘副本损坏/源目录变化不删原件，目录跨盘与旧孤立项目可恢复');
+console.log('PASS 回收站索引失败/损坏/非法条目容错仍能列出恢复，跨盘副本损坏/源目录变化不删原件，目录跨盘与旧孤立项目可恢复');
 
 // 在真正的进程中卡在替换之前，再强制结束；唯一配置必须仍为完整 JSON。
 const fixture = path.join(HOME, 'crash.mjs');

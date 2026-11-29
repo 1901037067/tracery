@@ -244,6 +244,27 @@ function sendJson(res, code, obj) {
   res.end(body);
 }
 
+/** 安全流式输出文件：捕获流错误防止未处理异常崩溃，并在连接关闭时及时销毁句柄 */
+function streamFile(res, filePath, headers) {
+  const stream = fs.createReadStream(filePath);
+  let opened = false;
+  stream.once('open', () => {
+    opened = true;
+    if (res.writableEnded || res.destroyed) { stream.destroy(); return; }
+    res.writeHead(200, headers);
+    stream.pipe(res);
+  });
+  stream.on('error', (error) => {
+    if (!opened && !res.headersSent) {
+      const status = error.code === 'ENOENT' ? 404 : error.code === 'EACCES' ? 403 : 500;
+      sendJson(res, status, { error: status === 404 ? '文件不存在' : '读取文件失败' });
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  });
+  res.once('close', () => { if (!stream.destroyed) stream.destroy(); });
+}
+
 function readBody(req, limit = 32 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     if (req.aborted || req.destroyed) { reject(new Error('请求已中断')); return; }
@@ -469,6 +490,7 @@ async function processRequest(req, res) {
     if (p === '/api/note' && req.method === 'PUT') {
       const { path: rel, content, expectedRevision, vaultRoot } = await readBody(req);
       if (!rel) return sendJson(res, 400, { error: '缺少 path' });
+      if (typeof content !== 'string') return sendJson(res, 400, { error: '笔记内容必须为字符串' });
       const target = vault;
       resolveInVault(target.root, rel);
       if (vaultRoot !== undefined && vaultRoot !== target.root) return sendJson(res, 409, { error: '仓库已切换，原仓库的草稿已保留，请重新打开原仓库' });
@@ -574,6 +596,10 @@ async function processRequest(req, res) {
         const absTarget = resolveInVault(target.root, overwrite);
         if (!fs.existsSync(absTarget) || !fs.statSync(absTarget).isFile()) {
           return sendJson(res, 404, { error: '要覆盖的文件不存在' });
+        }
+        const targetExt = path.extname(absTarget).slice(1).toLowerCase().replace(/^jpeg$/, 'jpg');
+        if (!Object.values(MIME_EXT).includes(targetExt) || targetExt !== ext) {
+          return sendJson(res, 400, { error: '只能覆盖同类型的受支持附件文件' });
         }
         rel = overwrite;
       } else {
@@ -681,8 +707,7 @@ async function processRequest(req, res) {
       }
       const mime = MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream';
       // 图片会被「编辑绘图」覆盖写，浏览器不能拿旧缓存：每次都回源校验
-      res.writeHead(200, { ...attachmentHeaders(path.extname(abs), mime), 'Cache-Control': 'no-cache' });
-      fs.createReadStream(abs).pipe(res);
+      streamFile(res, abs, { ...attachmentHeaders(path.extname(abs), mime), 'Cache-Control': 'no-cache' });
       return;
     }
     // 兼容旧接口：映射到 settings
@@ -693,7 +718,12 @@ async function processRequest(req, res) {
     }
 
     // ---- 静态资源 ----
-    let filePath = resolveInDirectory(PUBLIC_DIR, p === '/' ? 'index.html' : decodeURIComponent(p).slice(1));
+    let decodedPath = 'index.html';
+    if (p !== '/') {
+      try { decodedPath = decodeURIComponent(p).slice(1); }
+      catch { return sendJson(res, 400, { error: '请求路径编码无效' }); }
+    }
+    let filePath = resolveInDirectory(PUBLIC_DIR, decodedPath);
     if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
       // SPA 回退
       filePath = path.join(PUBLIC_DIR, 'index.html');
@@ -705,8 +735,7 @@ async function processRequest(req, res) {
       res.writeHead(200, { 'Content-Type': mime, 'Content-Security-Policy': contentSecurityPolicy(origin, html) });
       return res.end(html);
     }
-    res.writeHead(200, { 'Content-Type': mime });
-    fs.createReadStream(filePath).pipe(res);
+    streamFile(res, filePath, { 'Content-Type': mime });
   } catch (err) {
     console.error('[api error]', p, err);
     sendJson(res, err.status || 500, { error: String(err.message || err) });

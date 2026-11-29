@@ -23,7 +23,7 @@ import { rememberDraft, clearSavedDraft, recoverDraft, archiveDraft, showRecover
 import { VirtualTree, flattenTree } from './virtual-tree.js';
 import { FILE_SORTS, validSort, sortTree } from './file-sort.js';
 import { noteIndex, resolveNote, missingNotePath, normalizeNotePath, wikiParts, isAttachmentTarget } from './wiki-path.js';
-import { noteAnchors, selectNoteContent } from './note-embed.js';
+import { noteAnchors, selectNoteContent, renderNoteContent } from './note-embed.js';
 import { createSidebarContext, initLibraryTabs, initPhoneAccess, copyLocalText } from './sidebar.js';
 import { HOTKEY_COMMANDS, bindingFor, shortcutFromEvent, shortcutLabel } from './hotkeys.js';
 import { toggleBold, toggleItalic, toggleStrike, insertWikilink } from './cm/editing.js';
@@ -145,7 +145,7 @@ const savedGroups = createSavedGroups({ state, openNote,
 /* ================= 启动 ================= */
 async function boot() {
   // 调试/测试钩子
-  window.__tracery = { editor, state, Api, openNote, switchPanel, switchRightPanel, exportHtml, exportPdf, togglePin, openTrash, revealInTree, prepareClose, openRecoveryCenter };
+  window.__tracery = { editor, state, Api, openNote, switchPanel, switchRightPanel, buildExportHtml, exportHtml, exportPdf, togglePin, openTrash, revealInTree, prepareClose, openRecoveryCenter };
   const st = await Api.state();
   state.access = st.access || {local:true,mode:'write'};
   if (st.storageWarnings?.length) toast(st.storageWarnings.join('；'), 12000);
@@ -939,16 +939,61 @@ async function deleteFolder(rel) {
 }
 
 /* ================= 导出（HTML / PDF） ================= */
-/** 生成自包含的导出 HTML：内联样式 + 图片转 data URL，发给别人也能直接看 */
+/** 生成自包含的导出 HTML：解析相对图片与嵌入、内联主题与公式样式，发给别人也能直接看 */
 async function buildExportHtml() {
   const md = editor.getContent();
-  const root = renderMarkdown(md);
+  const currentPath = editor?.path || state.currentPath || '';
+  const resolveLink = (raw, from = currentPath) => (state.noteIndex ? resolveNote(raw, from, state.noteIndex) : null);
+  const resolveFile = (name, from = currentPath) => (from ? resolveEmbeddedFile(name, from) : resolveVaultFile(name));
+  const root = document.createElement('div');
+  root.append(renderMarkdown(md, {
+    resolve: (raw) => resolveLink(raw, currentPath),
+    resolveFile: (name) => resolveFile(name, currentPath),
+    fileUrl: (path) => Api.fileUrl(path),
+  }));
+  // 展开 ![[图片]] 与 ![[笔记]] 嵌入，避免导出时只剩空占位
+  const slots = [...root.querySelectorAll('.embed-slot')];
+  for (const slot of slots) {
+    const raw = slot.dataset.embed || '';
+    const { target, alias } = wikiParts(raw);
+    if (IMG_FILE_RE.test(target)) {
+      const resolved = resolveFile(target, currentPath);
+      if (resolved) {
+        const img = document.createElement('img');
+        img.src = Api.fileUrl(resolved);
+        img.alt = target;
+        img.className = 'md-image';
+        const width = Number.parseInt(alias, 10);
+        if (width > 0) img.style.width = `${Math.min(width, 1600)}px`;
+        slot.replaceWith(img);
+        continue;
+      }
+    }
+    const result = await loadEmbeddedNote(raw);
+    if (result && !result.error && result.path !== currentPath) {
+      const box = document.createElement('div');
+      box.className = 'export-embed';
+      box.append(renderNoteContent(result, {
+        resolveLink,
+        resolveFile,
+        fileUrl: (path) => Api.fileUrl(path),
+      }));
+      slot.replaceWith(box);
+    } else {
+      const fallback = document.createElement('span');
+      fallback.className = 'export-embed-missing';
+      fallback.textContent = alias || raw;
+      slot.replaceWith(fallback);
+    }
+  }
   // 图片转 data URL（导出文件不依赖本机服务）
   for (const img of root.querySelectorAll('img')) {
     const src = img.getAttribute('src') || '';
     if (!src || src.startsWith('data:')) continue;
     try {
-      const blob = await (await fetch(src)).blob();
+      const res = await fetch(src);
+      if (!res.ok) continue;
+      const blob = await res.blob();
       const dataUrl = await new Promise((res, rej) => {
         const fr = new FileReader();
         fr.onload = () => res(fr.result);
@@ -958,8 +1003,11 @@ async function buildExportHtml() {
       img.setAttribute('src', dataUrl);
     } catch { /* 拿不到就保留原地址 */ }
   }
-  let css = '';
-  try { css = await (await fetch('/css/style.css')).text(); } catch { /* 忽略 */ }
+  const themeName = (state.themeName || getSettings()?.themeName || 'apple').replace(/[^a-z0-9_-]/gi, '') || 'apple';
+  const cssUrls = ['/css/chrome-tokens.css', `/themes/${themeName}.css`, '/css/style.css'];
+  if (root.querySelector('.katex')) cssUrls.push('/vendor/katex/katex.min.css');
+  const cssParts = await Promise.all(cssUrls.map((url) => fetch(url).then((r) => (r.ok ? r.text() : '')).catch(() => '')));
+  const css = cssParts.filter(Boolean).join('\n').replace(/<\/style/gi, '<\\/style');
   const title = (state.currentPath || '笔记').split('/').pop().replace(/\.md$/i, '');
   return `<!DOCTYPE html>
 <html lang="zh-CN" data-theme="light">
@@ -969,10 +1017,12 @@ async function buildExportHtml() {
 <title>${escapeText(title)}</title>
 <style>${css}</style>
 <style>
-  html, body { background: #fff; }
+  html, body { background: #fff; color: var(--text, #1d1d1f); }
   body { margin: 0; padding: 48px 56px; }
   .export-body { max-width: 780px; margin: 0 auto; }
   .export-body pre { overflow-x: auto; }
+  .export-body img { max-width: 100%; height: auto; }
+  .export-embed { border-left: 3px solid var(--accent, #0a84ff); padding: 4px 0 4px 14px; margin: 12px 0; }
 </style>
 </head>
 <body><div class="markdown-body export-body">${root.innerHTML}</div></body>
